@@ -51,13 +51,6 @@ export const networkConfig = {
     chainId: 97,
     rpcUrl: "https://bsc-testnet-rpc.publicnode.com",
     contractAddress: "0x48463C89254d001Bdc6B5d2af92d531E60FB4f72",
-    tssSenderAddress: "0xb1325c98Bc338986B64355cD72deC0E5eEa22416",
-    bridgeAddress:
-      "b1325c98bc338986b64355cd72dec0e5eea22416000000000000000000000000",
-    gasConfig: {
-      gasLimit: 200000,
-      gasPriceTiers: [5, 10, 15, 20, 25, 30],
-    },
     deploymentBlock: 96441497,
   },
   supportedChains: {
@@ -66,13 +59,6 @@ export const networkConfig = {
       chainId: 80002,
       rpcUrl: "https://polygon-amoy-bor-rpc.publicnode.com",
       contractAddress: "0xD5409531c857AfD1b2fF6Cd527038e9981ef4863",
-      tssSenderAddress: "0x22BEAC0B1F0F370DB4D50AcEE16E9826964195F7",
-      bridgeAddress:
-        "22beac0b1f0f370db4d50acee16e9826964195f7000000000000000000000000",
-      gasConfig: {
-        gasLimit: 200000,
-        gasPriceTiers: [50, 100, 150, 200, 250, 300],
-      },
       deploymentBlock: 34134604,
     },
     "97": {
@@ -80,13 +66,6 @@ export const networkConfig = {
       chainId: 97,
       rpcUrl: "https://bsc-testnet-rpc.publicnode.com",
       contractAddress: "0x48463C89254d001Bdc6B5d2af92d531E60FB4f72",
-      tssSenderAddress: "0xb1325c98Bc338986B64355cD72deC0E5eEa22416",
-      bridgeAddress:
-        "b1325c98bc338986b64355cd72dec0e5eea22416000000000000000000000000",
-      gasConfig: {
-        gasLimit: 200000,
-        gasPriceTiers: [5, 10, 15, 20, 25, 30],
-      },
       deploymentBlock: 98195184,
     },
   },
