@@ -5,6 +5,12 @@ import { useEffect, useState, useCallback } from "react";
 import { ethers } from "ethers";
 import { useAccount, useSwitchChain } from "wagmi";
 import { wagmiConfig, isSupportedChain, networkConfig } from "@/app/wagmi";
+import {
+  createWalletProvider,
+  getConnectedWalletState,
+  subscribeWalletEvents,
+  switchWalletChain,
+} from "@/app/wallet-module";
 
 // Resolve contract address by type from networkConfig, independent of connected chain
 function resolveAddressByType(type: ContractType): string {
@@ -31,6 +37,26 @@ function resolveDeploymentBlockByType(type: ContractType): number {
   if (type === "Secondary") return secondaryCfg?.deploymentBlock ?? 0;
   if (type === "Vault") return networkConfig.vaultChain?.deploymentBlock ?? defaultCfg?.deploymentBlock ?? 0;
   return defaultCfg?.deploymentBlock ?? 0;
+}
+
+function getNativeCurrency(chainId: number) {
+  if (chainId === 97 || chainId === 56) {
+    return { name: "BNB", symbol: "BNB", decimals: 18 };
+  }
+  return { name: "MATIC", symbol: "MATIC", decimals: 18 };
+}
+
+function getWalletChainConfig(chainId: number) {
+  const config = networkConfig.supportedChains[String(chainId)];
+  if (!config?.rpcUrl) {
+    throw new Error(`Chain ${chainId} is not configured.`);
+  }
+  return {
+    chainId,
+    chainName: config.name,
+    rpcUrl: config.rpcUrl,
+    nativeCurrency: getNativeCurrency(chainId),
+  };
 }
 import { toast } from "react-toastify";
 import { colors } from "@/theme/colors";
@@ -164,70 +190,83 @@ function Multisig() {
   // Initialize provider
   useEffect(() => {
     async function init() {
-      if (!window.ethereum) return;
-      const p = new ethers.BrowserProvider(window.ethereum);
-      setProvider(p);
       try {
-        const net = await p.getNetwork();
-        setChainId(Number(net.chainId));
-      } catch {}
-      try {
-        const accounts = await window.ethereum.request({
-          method: "eth_accounts",
-        });
-        if (accounts.length > 0) {
-          const s = await p.getSigner();
-          setSigner(s);
-        }
-      } catch {}
+        const walletState = await getConnectedWalletState();
+        setProvider(walletState.provider);
+        setSigner(walletState.signer);
+        setChainId(walletState.chainId);
+      } catch {
+        // No browser wallet is available yet.
+      }
     }
     init();
   }, []);
 
   // Listen for chain/account changes
   useEffect(() => {
-    if (!window.ethereum) return;
-    const onChainChanged = async (hex: string) => {
+    const unsubscribe = subscribeWalletEvents(async (event, data) => {
+      const onChainChanged = async (hex: string) => {
       const id = Number(hex);
       setChainId(id);
       setOperations([]);
-      const p = new ethers.BrowserProvider(window.ethereum);
+      const p = await createWalletProvider();
       setProvider(p);
-      if (isConnected) {
+      if (isConnected || signer) {
         try {
           const s = await p.getSigner();
           setSigner(s);
         } catch {}
       }
-    };
-    const onAccountsChanged = async (accounts: string[]) => {
-      if (accounts.length === 0) {
+      };
+      const onAccountsChanged = async () => {
+      const walletState = await getConnectedWalletState().catch(() => null);
+      if (!walletState?.signer) {
         setSigner(null);
-      } else if (provider) {
+      } else {
         try {
-          const s = await provider.getSigner();
-          setSigner(s);
+          setProvider(walletState.provider);
+          setSigner(walletState.signer);
+          setChainId(walletState.chainId);
         } catch {}
       }
-    };
-    window.ethereum.on("chainChanged", onChainChanged);
-    window.ethereum.on("accountsChanged", onAccountsChanged);
-    return () => {
-      window.ethereum.removeListener("chainChanged", onChainChanged);
-      window.ethereum.removeListener("accountsChanged", onAccountsChanged);
-    };
-  }, [provider, isConnected]);
+      };
+
+      if (event === "chainChanged") {
+        await onChainChanged(String(data || ""));
+      } else if (event === "accountChanged" || event === "disconnected") {
+        await onAccountsChanged();
+      }
+    });
+
+    return unsubscribe;
+  }, [provider, isConnected, signer]);
 
   // Sync signer when isConnected changes
   useEffect(() => {
     if (!isConnected) {
-      setSigner(null);
+      getConnectedWalletState()
+        .then((walletState) => {
+          if (!walletState.signer) {
+            setSigner(null);
+            return;
+          }
+          setProvider(walletState.provider);
+          setSigner(walletState.signer);
+          setChainId(walletState.chainId);
+        })
+        .catch(() => {
+          setSigner(null);
+        });
       return;
     }
     if (provider) {
       provider
         .getSigner()
         .then(setSigner)
+        .catch(() => {});
+    } else {
+      createWalletProvider()
+        .then(setProvider)
         .catch(() => {});
     }
   }, [isConnected, provider]);
@@ -807,8 +846,14 @@ function Multisig() {
                     setOperations([]);
                     setShowCreateForm(false);
                     const targetChain = resolveChainByType(type);
-                    if (isConnected && chainId !== targetChain) {
-                      switchChain({ chainId: targetChain });
+                    if ((isConnected || signer) && chainId !== targetChain) {
+                      if (isConnected) {
+                        switchChain({ chainId: targetChain });
+                      } else {
+                        switchWalletChain(getWalletChainConfig(targetChain)).catch(() => {
+                          toast.error("Failed to switch network");
+                        });
+                      }
                     }
                   }}
                   style={{
@@ -934,7 +979,7 @@ function Multisig() {
           </div>
 
           {/* Connection warning */}
-          {!isConnected && (
+          {!isConnected && !signer && (
             <div
               style={{
                 marginTop: "1rem",
@@ -1364,7 +1409,7 @@ function Multisig() {
                 🔗
               </div>
               <p style={{ margin: 0 }}>
-                {!isConnected
+                {!isConnected && !signer
                   ? "Connect wallet and select a network to view operations."
                   : !isChainSupported
                     ? "Switch to a supported network."

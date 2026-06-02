@@ -23,11 +23,37 @@ import { toast } from "react-toastify";
 import { useAccount, useSwitchChain } from "wagmi";
 import { colors } from "@/theme/colors";
 import { ConnectButton } from "@rainbow-me/rainbowkit";
+import {
+  createWalletProvider,
+  getConnectedWalletState,
+  subscribeWalletEvents,
+  switchWalletChain,
+} from "@/app/wallet-module";
 
 const enableLiberdusNetwork = isLiberdusNetworkEnabled();
 const LiberdusABI = LiberdusArtifact.abi;
 const LiberdusSecondaryABI = LiberdusSecondaryArtifact.abi;
 const VaultABI = VaultArtifact.abi;
+
+function getNativeCurrency(chainId: number) {
+  if (chainId === 97 || chainId === 56) {
+    return { name: "BNB", symbol: "BNB", decimals: 18 };
+  }
+  return { name: "MATIC", symbol: "MATIC", decimals: 18 };
+}
+
+function getWalletChainConfig(chainId: number) {
+  const config = networkConfig.supportedChains[String(chainId)];
+  if (!config?.rpcUrl) {
+    throw new Error(`Chain ${chainId} is not configured.`);
+  }
+  return {
+    chainId,
+    chainName: config.name,
+    rpcUrl: config.rpcUrl,
+    nativeCurrency: getNativeCurrency(chainId),
+  };
+}
 
 // SVG Refresh Icon Component
 const RefreshIcon = ({ size = 12, isLoading = false }: { size?: number; isLoading?: boolean }) => (
@@ -372,7 +398,11 @@ function CrossChain() {
   const handleFromChainSelect = async (newFromChainId: number) => {
     setFromChainId(newFromChainId);
     try {
-      await switchChain({ chainId: newFromChainId });
+      if (isConnected) {
+        await switchChain({ chainId: newFromChainId });
+      } else if (signer) {
+        await switchWalletChain(getWalletChainConfig(newFromChainId));
+      }
     } catch (error) {
       console.error("Failed to switch chain:", error);
     }
@@ -381,7 +411,11 @@ function CrossChain() {
   // Switch wallet to the required chain
   const handleSwitchToRequiredChain = async () => {
     try {
-      await switchChain({ chainId: requiredChainId });
+      if (isConnected) {
+        await switchChain({ chainId: requiredChainId });
+      } else {
+        await switchWalletChain(getWalletChainConfig(requiredChainId));
+      }
     } catch (error) {
       console.error("Failed to switch chain:", error);
       toast.error("Failed to switch network");
@@ -449,7 +483,7 @@ function CrossChain() {
     setIsLoadingBalance(true);
     try {
       const contractAddress = getContractAddress(chainId);
-      const freshProvider = new ethers.BrowserProvider(window.ethereum);
+      const freshProvider = await createWalletProvider();
       // Balance is always on the ERC20 token contract (Liberdus ABI has balanceOf)
       const freshContract = new ethers.Contract(
         contractAddress,
@@ -493,28 +527,13 @@ function CrossChain() {
   // Initialize provider and check connection status on mount
   useEffect(() => {
     async function initializeProvider() {
-      if (window.ethereum) {
-        const provider = new ethers.BrowserProvider(window.ethereum);
-        setProvider(provider);
-
-        try {
-          const accounts = await window.ethereum.request({
-            method: "eth_accounts",
-          });
-          if (accounts.length > 0) {
-            const signer = await provider.getSigner();
-            setSigner(signer);
-          }
-        } catch (error) {
-          console.error("Error checking connection status:", error);
-        }
-
-        try {
-          const network = await provider.getNetwork();
-          setChainId(Number(network.chainId));
-        } catch (error) {
-          console.error("Error getting network:", error);
-        }
+      try {
+        const walletState = await getConnectedWalletState();
+        setProvider(walletState.provider);
+        setSigner(walletState.signer);
+        setChainId(walletState.chainId);
+      } catch (error) {
+        console.error("Error initializing wallet provider:", error);
       }
     }
 
@@ -524,17 +543,34 @@ function CrossChain() {
   // Update provider when connection status changes
   useEffect(() => {
     if (!isConnected) {
-      setSigner(null);
-      setBalance("0");
-      setAmount("");
-      amountRef.current = "";
-      setAmountError("");
+      getConnectedWalletState()
+        .then((walletState) => {
+          if (!walletState.signer) {
+            setSigner(null);
+            setBalance("0");
+            setAmount("");
+            amountRef.current = "";
+            setAmountError("");
+            return;
+          }
+          setProvider(walletState.provider);
+          setSigner(walletState.signer);
+          setChainId(walletState.chainId);
+        })
+        .catch(() => {
+          setSigner(null);
+          setBalance("0");
+          setAmount("");
+          amountRef.current = "";
+          setAmountError("");
+        });
       return;
     }
 
-    if (window.ethereum && !provider) {
-      const newProvider = new ethers.BrowserProvider(window.ethereum);
-      setProvider(newProvider);
+    if (!provider) {
+      createWalletProvider()
+        .then(setProvider)
+        .catch(() => null);
     }
   }, [isConnected, provider]);
 
@@ -566,7 +602,7 @@ function CrossChain() {
 
     getChainIdAndSetup();
 
-    if (window.ethereum) {
+    const unsubscribe = subscribeWalletEvents(async (event, data) => {
       const handleChainChanged = async (newChainId: string) => {
         const chainIdNum = Number(newChainId);
 
@@ -580,10 +616,10 @@ function CrossChain() {
         setChainId(chainIdNum);
 
         try {
-          const newProvider = new ethers.BrowserProvider(window.ethereum);
+          const newProvider = await createWalletProvider();
           setProvider(newProvider);
 
-          if (isConnected) {
+          if (isConnected || signer) {
             const newSigner = await newProvider.getSigner();
             setSigner(newSigner);
           }
@@ -595,37 +631,34 @@ function CrossChain() {
         }
       };
 
-      const handleAccountsChanged = async (accounts: string[]) => {
-        if (accounts.length === 0) {
+      const handleAccountsChanged = async () => {
+        const walletState = await getConnectedWalletState().catch(() => null);
+        if (!walletState?.signer) {
           setSigner(null);
           setBalance("0");
           setAmount("");
           amountRef.current = "";
           setAmountError("");
-        } else if (provider) {
+        } else {
           try {
-            const signer = await provider.getSigner();
-            setSigner(signer);
+            setProvider(walletState.provider);
+            setSigner(walletState.signer);
+            setChainId(walletState.chainId);
           } catch (error) {
             console.error("Error getting signer after account change:", error);
           }
         }
       };
 
-      window.ethereum.on("chainChanged", handleChainChanged);
-      window.ethereum.on("accountsChanged", handleAccountsChanged);
+      if (event === "chainChanged") {
+        await handleChainChanged(String(data || ""));
+      } else if (event === "accountChanged" || event === "disconnected") {
+        await handleAccountsChanged();
+      }
+    });
 
-      return () => {
-        if (window.ethereum) {
-          window.ethereum.removeListener("chainChanged", handleChainChanged);
-          window.ethereum.removeListener(
-            "accountsChanged",
-            handleAccountsChanged
-          );
-        }
-      };
-    }
-  }, [provider, chainId, isConnected]);
+    return unsubscribe;
+  }, [provider, chainId, isConnected, signer]);
 
   // Update contracts when chain changes
   useEffect(() => {
@@ -998,7 +1031,7 @@ function CrossChain() {
           </div>
 
           {/* Amount Section */}
-          {isCurrentChainSupported && isConnected && isOnRequiredChain && (
+          {isCurrentChainSupported && (isConnected || signer) && isOnRequiredChain && (
             <div
               style={{
                 display: "flex",
@@ -1200,10 +1233,11 @@ function CrossChain() {
               const ready = mounted && authenticationStatus !== "loading";
               const connected =
                 ready &&
-                account &&
-                chain &&
-                (!authenticationStatus ||
-                  authenticationStatus === "authenticated");
+                ((account &&
+                  chain &&
+                  (!authenticationStatus ||
+                    authenticationStatus === "authenticated")) ||
+                  Boolean(signer));
 
               const needsChainSwitch = connected && isCurrentChainSupported && !isOnRequiredChain;
               const isWrongChain = connected && !isCurrentChainSupported;

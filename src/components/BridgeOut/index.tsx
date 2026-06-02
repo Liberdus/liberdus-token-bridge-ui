@@ -14,6 +14,12 @@ import { abi } from "../../utils/abis/Liberdus.json";
 import { toast } from "react-toastify";
 import { useAccount } from "wagmi";
 import { colors } from "@/theme/colors";
+import {
+  connectPrimaryWallet,
+  createWalletProvider,
+  getConnectedWalletState,
+  subscribeWalletEvents,
+} from "@/app/wallet-module";
 
 // SVG Refresh Icon Component
 const RefreshIcon = ({ size = 12, isLoading = false }) => (
@@ -86,7 +92,7 @@ function BridgeOut() {
     try {
       // Create a fresh contract instance to avoid stale network errors
       const contractAddress = getContractAddress(chainId);
-      const freshProvider = new ethers.BrowserProvider(window.ethereum);
+      const freshProvider = await createWalletProvider();
       const freshContract = new ethers.Contract(
         contractAddress,
         abi,
@@ -130,31 +136,13 @@ function BridgeOut() {
   // Initialize provider and check connection status on mount
   useEffect(() => {
     async function initializeProvider() {
-      if (window.ethereum) {
-        const provider = new ethers.BrowserProvider(window.ethereum);
-        setProvider(provider);
-
-        // Check if already connected
-        try {
-          const accounts = await window.ethereum.request({
-            method: "eth_accounts",
-          });
-          if (accounts.length > 0) {
-            // Already connected, get signer
-            const signer = await provider.getSigner();
-            setSigner(signer);
-          }
-        } catch (error) {
-          console.error("Error checking connection status:", error);
-        }
-
-        // Get current network
-        try {
-          const network = await provider.getNetwork();
-          setChainId(Number(network.chainId));
-        } catch (error) {
-          console.error("Error getting network:", error);
-        }
+      try {
+        const walletState = await getConnectedWalletState();
+        setProvider(walletState.provider);
+        setSigner(walletState.signer);
+        setChainId(walletState.chainId);
+      } catch (error) {
+        console.error("Error initializing wallet provider:", error);
       }
     }
 
@@ -164,16 +152,32 @@ function BridgeOut() {
   // Update provider when connection status changes
   useEffect(() => {
     if (!isConnected) {
-      setSigner(null);
-      setBalance("0"); // Reset balance when disconnected
-      setAmount("0");
-      setAmountError("");
+      getConnectedWalletState()
+        .then((walletState) => {
+          if (!walletState.signer) {
+            setSigner(null);
+            setBalance("0");
+            setAmount("0");
+            setAmountError("");
+            return;
+          }
+          setProvider(walletState.provider);
+          setSigner(walletState.signer);
+          setChainId(walletState.chainId);
+        })
+        .catch(() => {
+          setSigner(null);
+          setBalance("0");
+          setAmount("0");
+          setAmountError("");
+        });
       return;
     }
 
-    if (window.ethereum && !provider) {
-      const newProvider = new ethers.BrowserProvider(window.ethereum);
-      setProvider(newProvider);
+    if (!provider) {
+      createWalletProvider()
+        .then(setProvider)
+        .catch(() => null);
     }
   }, [isConnected, provider]);
 
@@ -206,7 +210,7 @@ function BridgeOut() {
     getChainIdAndSetup();
 
     // Listen for network changes
-    if (window.ethereum) {
+    const unsubscribe = subscribeWalletEvents(async (event, data) => {
       const handleChainChanged = async (newChainId: string) => {
         const chainIdNum = Number(newChainId);
         console.log("Chain changed to:", chainIdNum);
@@ -220,11 +224,11 @@ function BridgeOut() {
 
         // Create new provider for the new network
         try {
-          const newProvider = new ethers.BrowserProvider(window.ethereum);
+          const newProvider = await createWalletProvider();
           setProvider(newProvider);
 
           // Get new signer if connected
-          if (isConnected) {
+          if (isConnected || signer) {
             const newSigner = await newProvider.getSigner();
             setSigner(newSigner);
           }
@@ -236,18 +240,20 @@ function BridgeOut() {
         }
       };
 
-      const handleAccountsChanged = async (accounts: string[]) => {
-        if (accounts.length === 0) {
+      const handleAccountsChanged = async () => {
+        const walletState = await getConnectedWalletState().catch(() => null);
+        if (!walletState?.signer) {
           // User disconnected
           setSigner(null);
           setBalance("0");
           setAmount("0");
           setAmountError("");
-        } else if (provider) {
+        } else {
           // User connected or switched accounts
           try {
-            const signer = await provider.getSigner();
-            setSigner(signer);
+            setProvider(walletState.provider);
+            setSigner(walletState.signer);
+            setChainId(walletState.chainId);
             // Balance will be fetched in the balance effect
           } catch (error) {
             console.error("Error getting signer after account change:", error);
@@ -255,20 +261,15 @@ function BridgeOut() {
         }
       };
 
-      window.ethereum.on("chainChanged", handleChainChanged);
-      window.ethereum.on("accountsChanged", handleAccountsChanged);
+      if (event === "chainChanged") {
+        await handleChainChanged(String(data || ""));
+      } else if (event === "accountChanged" || event === "disconnected") {
+        await handleAccountsChanged();
+      }
+    });
 
-      return () => {
-        if (window.ethereum) {
-          window.ethereum.removeListener("chainChanged", handleChainChanged);
-          window.ethereum.removeListener(
-            "accountsChanged",
-            handleAccountsChanged
-          );
-        }
-      };
-    }
-  }, [provider, chainId, isConnected]);
+    return unsubscribe;
+  }, [provider, chainId, isConnected, signer]);
 
   // Update contract when chain changes
   useEffect(() => {
@@ -349,28 +350,15 @@ function BridgeOut() {
   }, [provider, isConnected]);
 
   const connectWallet = async () => {
-    if (window.ethereum) {
-      try {
-        // Request account access
-        await window.ethereum.request({ method: "eth_requestAccounts" });
-
-        const provider = new ethers.BrowserProvider(window.ethereum);
-        setProvider(provider);
-
-        const signer = await provider.getSigner();
-        setSigner(signer);
-
-        // Get network info
-        const network = await provider.getNetwork();
-        setChainId(Number(network.chainId));
-
-        toast.success("Wallet connected successfully!");
-      } catch (error) {
-        console.error("Error connecting wallet:", error);
-        toast.error("Failed to connect wallet");
-      }
-    } else {
-      toast.error("MetaMask not found. Please install MetaMask.");
+    try {
+      const walletState = await connectPrimaryWallet();
+      setProvider(walletState.provider);
+      setSigner(walletState.signer);
+      setChainId(walletState.chainId);
+      toast.success("Wallet connected successfully!");
+    } catch (error) {
+      console.error("Error connecting wallet:", error);
+      toast.error(error instanceof Error ? error.message : "Failed to connect wallet");
     }
   };
 
@@ -713,7 +701,7 @@ function BridgeOut() {
           </div>
 
           {/* Form Fields - Only show if on supported network */}
-          {isCurrentChainSupported && isConnected && (
+          {isCurrentChainSupported && (isConnected || signer) && (
             <div
               style={{
                 display: "flex",
